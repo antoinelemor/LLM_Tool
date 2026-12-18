@@ -93,6 +93,7 @@ except ImportError:
 from ..annotators.api_clients import create_api_client
 from ..annotators.prompt_manager import PromptManager
 from ..annotators.json_cleaner import JSONCleaner, clean_json_output
+from ..utils import annotation_validation as validation
 from ..config.settings import Settings
 from ..utils.data_filter_logger import get_filter_logger
 from ..utils.key_order import (
@@ -568,21 +569,27 @@ class LLMAnnotator:
             return self._load_postgresql(config['db_config']), metadata
 
         elif source in ['csv', 'excel', 'parquet', 'rdata', 'rds']:
-            return self._load_file(config['file_path'], source), metadata
+            window = config.get('context_window_config')
+            document = window.get('document_id_column') if _document_context_enabled(window) else None
+            return self._load_file(config['file_path'], source, document), metadata
 
         else:
             raise ValueError(f"Unsupported data source: {source}")
 
-    def _load_file(self, file_path: str, format: str) -> pd.DataFrame:
+    def _load_file(
+        self, file_path: str, format: str, document: Optional[str] = None
+    ) -> pd.DataFrame:
         """Load data from file"""
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"File not found: {file_path}")
 
+        # Preserve distinct document labels such as "001" and "1".
+        dtypes = {document: str} if document else None
         if format == 'csv':
-            return pd.read_csv(path)
+            return pd.read_csv(path, dtype=dtypes)
         elif format == 'excel':
-            return pd.read_excel(path)
+            return pd.read_excel(path, dtype=dtypes)
         elif format == 'parquet':
             return pd.read_parquet(path)
         elif format == 'json':
@@ -607,6 +614,49 @@ class LLMAnnotator:
         query = db_config.get('query') or f"SELECT * FROM {db_config['table']}"
         with engine.connect() as conn:
             return pd.read_sql_query(query, conn)
+
+    def restore_csv_checkpoint(
+        self, source: Path, checkpoint: Path, identifier: str, text: str,
+        *, prompts=None, context_config=None,
+    ) -> pd.DataFrame:
+        """Rebuild the ordered input from a sparse or complete CSV checkpoint.
+
+        Incremental workers append in completion order. Only the source determines
+        row positions, generated IDs and context. Never assign IDs to a partial file.
+        """
+        document = context_config.get('document_id_column') if _document_context_enabled(context_config) else None
+        data = self._load_file(source, 'csv', document)
+        saved = self._load_file(checkpoint, 'csv', document)
+        if identifier not in saved or text not in saved or 'annotation' not in saved:
+            raise ValueError("Checkpoint must include the saved identifier, text and annotation")
+        if text not in data or self._resolve_identifier_column(data, identifier) != identifier:
+            raise ValueError("Cannot reproduce the checkpoint identifier and text from the source")
+
+        def keys(frame):
+            if frame[identifier].isna().any():
+                raise ValueError("Missing row identifier in source or checkpoint")
+            return pd.MultiIndex.from_frame(frame[[identifier, text]])
+
+        source_keys = keys(data)
+        if not source_keys.is_unique:
+            raise ValueError("Ambiguous source rows with the same identifier and text")
+        positions = source_keys.get_indexer(keys(saved))
+        if (positions < 0).any():
+            raise ValueError("Unknown checkpoint identifier or changed source text")
+
+        # Discard blanks and invalid attempts BEFORE resolving duplicates.
+        # An invalid retry must never displace a previously accepted answer.
+        saved.index = positions
+        answered = validation.completed_mask(saved['annotation'], prompts)
+        complete = saved.loc[answered]
+        if complete.index.has_duplicates:
+            if complete.groupby(level=0)['annotation'].nunique().gt(1).any():
+                raise ValueError("Conflicting annotations for the same source row")
+            complete = complete.loc[~complete.index.duplicated(keep='last')]
+        for col in ('annotation', 'annotation_inference_time'):
+            if col in complete:
+                data[col] = complete[col].reindex(data.index)
+        return data
 
     def _prepare_prompts(self, config: Dict[str, Any]) -> List[Dict]:
         """Prepare prompts for annotation"""
@@ -657,6 +707,13 @@ class LLMAnnotator:
         """
         Perform annotation on the data.
         """
+        # Reject invalid schemas before building tasks. A saved answer must
+        # meet exactly the same contract as a new answer to be skipped.
+        validation.check_prompts(prompts)
+        strict = validation.enabled(prompts)
+        if strict:
+            config['prompts'] = prompts
+
         # Setup columns
         text_columns = config.get('text_columns', [])
         if not text_columns:
@@ -678,9 +735,16 @@ class LLMAnnotator:
 
         # Filter data for annotation
         filter_logger = get_filter_logger()
+        if strict and annotation_column in data.columns:
+            valid = validation.completed_mask(data[annotation_column], prompts)
+            data[annotation_column] = data[annotation_column].astype(object).where(valid, None)
         if resume and annotation_column in data.columns:
             data_before_filter = data.copy()
-            data_to_annotate = data[data[annotation_column].isna()].copy()
+            # All-empty CSV columns can be inferred as floating point.
+            data[annotation_column] = data[annotation_column].astype(object)
+            labels = data[annotation_column]
+            pending = labels.isna() | labels.astype(str).str.strip().eq('')
+            data_to_annotate = data.loc[pending].copy()
             already_annotated_count = len(data_before_filter) - len(data_to_annotate)
 
             # Log already-annotated rows that are being skipped
@@ -817,6 +881,12 @@ class LLMAnnotator:
             data[f"{annotation_column}_inference_time"] = pd.NA
 
         # Special handling for OpenAI batch mode
+        if strict:
+            # Count only targets selected for this run, excluding unsampled rows.
+            config['_validation_targets'] = len(data_to_annotate)
+            config['_validation_preserved'] = int(
+                data.loc[~data.index.isin(data_to_annotate.index), annotation_column].notna().sum()
+            )
         if config.get('annotation_mode') == 'openai_batch':
             return self._execute_openai_batch_annotation(
                 full_data=data,
@@ -837,7 +907,8 @@ class LLMAnnotator:
             prompts,
             text_columns,
             identifier_column,
-            config
+            config,
+            full_data=data if resume or _document_context_enabled(config.get('context_window_config')) else None,
         )
 
         # Execute annotation (sequential fallback when only one process requested)
@@ -999,6 +1070,7 @@ class LLMAnnotator:
 
         # Use full_data for context, or data if full_data not provided
         context_source = full_data if full_data is not None else data
+        document_index = _index_document_rows(context_source, context_config)
 
         # Build the model config dict once: it is identical for every row and is
         # pickled to each worker process, so it carries the Ollama endpoint as
@@ -1049,7 +1121,8 @@ class LLMAnnotator:
                     data=context_source,
                     current_idx=idx,
                     text_column=primary_column,
-                    context_config=context_config
+                    context_config=context_config,
+                    document_index=document_index,
                 )
                 task['context_before'] = context_before
                 task['context_after'] = context_after
@@ -1156,6 +1229,8 @@ class LLMAnnotator:
                                 full_data.loc[first_match, f"{annotation_column}_inference_time"] = inference_time
 
                         # Track status
+                        if status == 'invalid_annotation':
+                            self.logger.warning("Row %s left pending after invalid replies", identifier)
                         if final_json:
                             status_counts['success'] += 1
                             batch_results.append((identifier, final_json, inference_time))
@@ -1174,7 +1249,7 @@ class LLMAnnotator:
                             else:
                                 pending_save += 1
                                 if pending_save >= OTHER_FORMAT_SAVE_EVERY:
-                                    self._save_data(full_data, output_path, output_format)
+                                    self._save_checkpoint(full_data, output_path, output_format, is_resume)
                                     pending_save = 0
 
                         # Log if enabled
@@ -1202,10 +1277,10 @@ class LLMAnnotator:
                         if self.progress_callback:
                             if resume_already > 0:
                                 self.progress_callback(completed_count, total_tasks,
-                                    f"Annotated {completed_count}/{total_tasks} (+ {resume_already:,} previously done)")
+                                    f"Processed {completed_count}/{total_tasks} (+ {resume_already:,} previously done)")
                             else:
                                 self.progress_callback(completed_count, total_tasks,
-                                    f"Annotated {completed_count}/{total_tasks} items")
+                                    f"Processed {completed_count}/{total_tasks} items")
 
                     except Exception as e:
                         import traceback
@@ -1218,11 +1293,11 @@ class LLMAnnotator:
                         completed_count += 1
                         if self.progress_callback:
                             self.progress_callback(completed_count, total_tasks,
-                                f"Annotated {completed_count}/{total_tasks} items ({status_counts['error']} errors)")
+                                f"Processed {completed_count}/{total_tasks} items ({status_counts['error']} errors)")
 
         # Final save if needed
         if save_incrementally and output_path and pending_save > 0:
-            self._save_data(full_data, output_path, output_format)
+            self._save_checkpoint(full_data, output_path, output_format, is_resume)
 
         # Report final progress
         if self.progress_callback:
@@ -1338,6 +1413,10 @@ class LLMAnnotator:
                 cleaned_json = result.get('cleaned_json')
                 status = result.get('status', 'unknown')
 
+                # Content errors have already exhausted the prompt retry budget.
+                # Never send them into the backend health-check/reset queue.
+                if status == 'invalid_annotation':
+                    break
                 # If we got a valid result, break out of retry loop
                 if final_json:
                     if row_attempts > 1:
@@ -1393,6 +1472,9 @@ class LLMAnnotator:
                         )
                     except Exception as sync_err:
                         self.logger.debug(f"Doccano sync error (queued): {sync_err}")
+            elif status == 'invalid_annotation':
+                status_counts['error'] += 1
+                self.logger.warning("Row %s left pending after invalid replies", identifier)
             else:
                 status_counts['error'] += 1
                 consecutive_row_failures += 1
@@ -1440,7 +1522,7 @@ class LLMAnnotator:
                 else:
                     pending_save += 1
                     if pending_save >= OTHER_FORMAT_SAVE_EVERY:
-                        self._save_data(full_data, output_path, output_format)
+                        self._save_checkpoint(full_data, output_path, output_format, is_resume)
                         pending_save = 0
 
             if log_enabled and log_path:
@@ -1460,15 +1542,15 @@ class LLMAnnotator:
                 _debug_trace(f"[ANNOTATOR SEQUENTIAL] Progress: {completed_count}/{total_tasks}")
                 if resume_already > 0:
                     self.progress_callback(completed_count, total_tasks,
-                        f"Annotated {completed_count}/{total_tasks} (+ {resume_already:,} previously done)")
+                        f"Processed {completed_count}/{total_tasks} (+ {resume_already:,} previously done)")
                 else:
                     self.progress_callback(completed_count, total_tasks,
-                        f"Annotated {completed_count}/{total_tasks} items")
+                        f"Processed {completed_count}/{total_tasks} items")
 
         if save_incrementally and output_path and (output_format != 'csv' or is_resume) and pending_save > 0:
-            self._save_data(full_data, output_path, output_format)
+            self._save_checkpoint(full_data, output_path, output_format, is_resume)
         elif not save_incrementally and output_path:
-            self._save_data(full_data, output_path, output_format)
+            self._save_checkpoint(full_data, output_path, output_format, is_resume)
 
         # ============================================================
         # RETRY FAILED TASKS - Process the failed queue
@@ -1553,7 +1635,7 @@ class LLMAnnotator:
                             if output_format == 'csv' and use_csv_append:
                                 self._append_to_csv(full_data, identifier, identifier_column, annotation_column, output_path, row_index=retry_row_idx)
                             else:
-                                self._save_data(full_data, output_path, output_format)
+                                self._save_checkpoint(full_data, output_path, output_format, is_resume)
 
                         try:
                             self.last_annotation = json.loads(final_json) if isinstance(final_json, str) else final_json
@@ -1703,13 +1785,27 @@ class LLMAnnotator:
                 totals["reasoning_tokens"] += completion_details.get("reasoning_tokens") or 0
             return totals
 
-        def compose_text(row: pd.Series) -> str:
+        context_config = config.get('context_window_config')
+        context_enabled = context_config and context_config.get('enabled', False)
+        document_index = _index_document_rows(full_data, context_config)
+        if document_index is not None and not data_subset[identifier_column].astype(str).is_unique:
+            raise ValueError("Batch context requires a unique row identifier across documents")
+
+        def compose_text(row: pd.Series, row_index: Any, *, retry: bool = False) -> str:
             segments: List[str] = []
             for column in text_columns:
                 value = row.get(column)
                 if pd.notna(value):
                     segments.append(str(value))
-            return "\n\n".join(segments).strip()
+            current = "\n\n".join(segments).strip()
+            if not context_enabled or not text_columns or (retry and document_index is None):
+                return current
+            before, _, after = _build_context_text(
+                full_data, row_index, text_columns[0], context_config, document_index
+            )
+            return _format_context_prompt(
+                before, current, after, context_config.get('labels') or DEFAULT_CONTEXT_LABELS
+            )
 
         model_lower = str(model_name).lower()
 
@@ -1785,7 +1881,7 @@ class LLMAnnotator:
             }
 
             row_series = pd.Series(row_dict)
-            text_payload = compose_text(row_series)
+            text_payload = compose_text(row_series, row_dict['row_index'], retry=True)
 
             for prompt_index in missing_indices:
                 prompt_cfg = prompts_by_index.get(prompt_index)
@@ -1822,11 +1918,13 @@ class LLMAnnotator:
                         length_retry_cap
                     )
                 try:
-                    cleaned_json = self.analyze_text_with_model(
+                    cleaned_json = _generate_checked(
+                        self, prompt_cfg, attempts=1,
                         text=text_payload,
                         prompt=prompt_template,
                         model_config=local_retry_config,
-                        schema=schema
+                        schema=schema,
+                        context_formatted=document_index is not None,
                     )
                 except Exception as exc:
                     self.logger.warning("[BATCH] Retry failed for %s prompt %s: %s", identifier_key, prompt_index, exc)
@@ -1858,7 +1956,7 @@ class LLMAnnotator:
                         status_counts['decode_error'] += 1
                         continue
 
-                    if previous_status == 'parse_error':
+                    if previous_status in ('parse_error', 'invalid_annotation'):
                         status_counts['cleaning_failed'] = max(0, status_counts['cleaning_failed'] - 1)
                     elif previous_status == 'decode_error':
                         status_counts['decode_error'] = max(0, status_counts['decode_error'] - 1)
@@ -1881,35 +1979,10 @@ class LLMAnnotator:
                     local_row_state['status'][prompt_key] = 'retry_failed'
                     local_row_state['errors'].append(f"Sequential retry returned empty response for prompt {prompt_index}")
 
-        # Context window configuration for batch
-        context_config = config.get('context_window_config')
-        context_enabled = context_config and context_config.get('enabled', False)
-        batch_labels = None
-        if context_enabled:
-            batch_labels = context_config.get('labels') or DEFAULT_CONTEXT_LABELS.copy()
-
         for row_index, row in data_subset.iterrows():
             identifier_value = row[identifier_column]
             identifier_key = str(identifier_value)
-            current_text = compose_text(row)
-
-            # Apply context window if enabled
-            if context_enabled and text_columns:
-                primary_column = text_columns[0]
-                context_before, _, context_after = _build_context_text(
-                    data=full_data,
-                    current_idx=row_index,
-                    text_column=primary_column,
-                    context_config=context_config
-                )
-                text_payload = _format_context_prompt(
-                    context_before=context_before,
-                    current_text=current_text,
-                    context_after=context_after,
-                    labels=batch_labels
-                )
-            else:
-                text_payload = current_text
+            text_payload = compose_text(row, row_index)
 
             if identifier_key not in row_lookup:
                 row_dict = row.to_dict()
@@ -2430,8 +2503,17 @@ class LLMAnnotator:
                         }
                         continue
 
-                    cleaned_json = message_content.strip()
-                    if expected_keys:
+                    cleaned_json = message_content.strip() if isinstance(message_content, str) else ''
+                    prompt_cfg = prompts_by_index[int(prompt_idx)]
+                    if prompt_cfg.get('response_schema') is not None:
+                        try:
+                            cleaned_json = validation.validate_reply(cleaned_json, prompt_cfg)
+                        except validation.InvalidAnnotation as exc:
+                            row_state['status'][prompt_key] = 'invalid_annotation'
+                            row_state['errors'].append(f"Prompt {prompt_idx}: {exc}")
+                            status_counts['cleaning_failed'] += 1
+                            continue
+                    elif expected_keys:
                         try:
                             cleaned_candidate = clean_json_output(cleaned_json, expected_keys)
                             if cleaned_candidate:
@@ -2697,6 +2779,12 @@ class LLMAnnotator:
             final_payload: Dict[str, Any] = reorder_payload(
                 merged_payload, all_expected_keys
             )
+            if validation.enabled(prompts) and (
+                any(row_state['status'].get(str(i)) != 'success' for i in prompts_by_index)
+                or not validation.valid_saved(json.dumps(merged_payload), prompts)
+            ):
+                # A partial merge, even after null padding, is not a completed row.
+                final_payload = {}
             row_state['merged'] = final_payload
             final_json = json.dumps(final_payload, ensure_ascii=False) if final_payload else None
             usage_totals = aggregate_usage(row_state.get('usage', {}).values())
@@ -2868,6 +2956,21 @@ class LLMAnnotator:
 
         return full_data
 
+    def _save_checkpoint(self, data, path, fmt, resume):
+        """Publish a complete resumed CSV in one replace, including on Windows."""
+        if not resume or fmt != 'csv':
+            return self._save_data(data, path, fmt)
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # A crash during a large rewrite must leave the last checkpoint readable.
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
+            temporary = Path(f.name)
+        try:
+            self._save_data(data, str(temporary), fmt)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def _save_results(self, data: pd.DataFrame, config: Dict[str, Any]):
         """Save annotation results"""
         output_path = config.get('output_path')
@@ -2885,13 +2988,15 @@ class LLMAnnotator:
             try:
                 # Ensure parent directory exists
                 Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-                self._save_data(data, output_path, output_format)
+                self._save_checkpoint(data, output_path, output_format, config.get('resume'))
                 if Path(output_path).exists():
                     self.logger.info(f"Results saved to {output_path}")
                 else:
                     self.logger.warning(f"Save called but file not found at {output_path}")
             except Exception as exc:
                 self.logger.error(f"Failed to save results to {output_path}: {exc}")
+                if config.get('resume') and output_format == 'csv':
+                    raise
 
             if config.get('create_annotated_subset'):
                 try:
@@ -3490,7 +3595,10 @@ class LLMAnnotator:
 
         annotated_rows = 0
         if annotation_column in data.columns:
-            annotated_rows = data[annotation_column].dropna().shape[0]
+            if validation.enabled(config.get('prompts')):
+                annotated_rows = int(validation.completed_mask(data[annotation_column], config['prompts']).sum())
+            else:
+                annotated_rows = data[annotation_column].dropna().shape[0]
 
         usage_columns = {
             'prompt_tokens': f"{annotation_column}_prompt_tokens",
@@ -3516,6 +3624,8 @@ class LLMAnnotator:
             'success_rate': (row_success_count / total * 100) if total > 0 else 0,
             'annotated_rows': int(annotated_rows),
             'total_annotated': int(annotated_rows),
+            'validation_pending': max(0, config.get('_validation_targets', 0)
+                                      + config.get('_validation_preserved', 0) - int(annotated_rows)),
             'success_count': row_success_count,
             'prompt_success_count': success,
             'error_count': errors,
@@ -3690,7 +3800,8 @@ class LLMAnnotator:
         prompt: str,
         model_config: Dict[str, Any],
         schema: Optional[BaseModel] = None,
-        context_formatted: bool = False
+        context_formatted: bool = False,
+        raw_response: bool = False,
     ) -> Optional[str]:
         """
         Analyze text using configured model.
@@ -3766,6 +3877,11 @@ class LLMAnnotator:
                 self.logger.warning(warning_msg)
             return None
 
+        if raw_response:
+            # Strict mode checks the original JSON before the legacy cleaner
+            # can drop extra fields, synthesize nulls, or collapse duplicate keys.
+            return response
+
         # Clean and validate response
         # Extract expected keys from schema if available
         expected_keys = []
@@ -3800,11 +3916,61 @@ class LLMAnnotator:
 # Context Window Helper Functions
 # =============================================================================
 
+# Each row points to its document's shared ordered index and its position in it.
+# Keep this local to task preparation. Workers receive only the requested text.
+_DocumentIndex = Dict[Any, Tuple[List[Any], int]]
+
+
+def _document_context_enabled(config: Optional[Dict[str, Any]]) -> bool:
+    return bool(config and config.get('enabled') and (
+        'document_id_column' in config or 'sentence_order_column' in config
+    ))
+
+
+def _index_document_rows(
+    data: pd.DataFrame, context_config: Optional[Dict[str, Any]]
+) -> Optional[_DocumentIndex]:
+    """Index the source once, independent of target selection and worker order."""
+    if not _document_context_enabled(context_config):
+        return None
+    document = context_config.get('document_id_column')
+    order = context_config.get('sentence_order_column')
+    if not document or not order or document == order:
+        raise ValueError("Choose distinct document ID and sentence order columns")
+    if document not in data or order not in data:
+        raise ValueError(f"Missing document context columns: {document!r}, {order!r}")
+    if not data.index.is_unique:
+        raise ValueError("Document context requires a unique source index")
+
+    ids = data[document]
+    if ids.isna().any() or ids.astype(str).str.strip().eq('').any():
+        raise ValueError(f"Missing document ID in {document!r}")
+    positions = pd.to_numeric(data[order], errors='coerce')
+    if (pd.api.types.is_bool_dtype(positions) or positions.isna().any()
+            or not np.isfinite(positions).all() or (positions % 1 != 0).any()):
+        raise ValueError(f"Expected a finite integer sentence order in {order!r}")
+
+    groups = defaultdict(dict)
+    for idx, doc_id, number in zip(data.index, ids, positions):
+        group = groups[doc_id]
+        if number in group:
+            raise ValueError(f"Duplicate sentence order {number} in document {doc_id!r}")
+        group[number] = idx
+
+    lookup = {}
+    for group in groups.values():
+        indices = [group[number] for number in sorted(group)]
+        for position, idx in enumerate(indices):
+            lookup[idx] = (indices, position)
+    return lookup
+
+
 def _build_context_text(
     data: pd.DataFrame,
     current_idx: Any,
     text_column: str,
-    context_config: Dict[str, Any]
+    context_config: Dict[str, Any],
+    document_index: Optional[_DocumentIndex] = None,
 ) -> Tuple[str, str, str]:
     """
     Build context text from neighboring rows in the DataFrame.
@@ -3819,6 +3985,8 @@ def _build_context_text(
         Column name containing text to extract
     context_config : dict
         Context window configuration with 'sentences_before' and 'sentences_after'
+    document_index : dict, optional
+        Reusable source index for document-bounded context.
 
     Returns
     -------
@@ -3828,17 +3996,23 @@ def _build_context_text(
     sentences_before = context_config.get('sentences_before', 0)
     sentences_after = context_config.get('sentences_after', 0)
 
-    # Get row indices as a list to find positions
-    all_indices = list(data.index)
-    try:
-        current_position = all_indices.index(current_idx)
-    except ValueError:
-        # Current index not found, return just the current text
-        current_text = ""
-        if current_idx in data.index:
-            val = data.loc[current_idx, text_column]
-            current_text = str(val) if pd.notna(val) else ""
-        return "", current_text, ""
+    if document_index is None and _document_context_enabled(context_config):
+        document_index = _index_document_rows(data, context_config)
+    if document_index is not None:
+        if current_idx not in document_index:
+            raise ValueError("Context target is missing from the original source")
+        all_indices, current_position = document_index[current_idx]
+    else:
+        # Existing sessions without grouping continue to use neighboring rows.
+        all_indices = list(data.index)
+        try:
+            current_position = all_indices.index(current_idx)
+        except ValueError:
+            current_text = ""
+            if current_idx in data.index:
+                val = data.loc[current_idx, text_column]
+                current_text = str(val) if pd.notna(val) else ""
+            return "", current_text, ""
 
     # Get context BEFORE (from oldest to most recent)
     context_before_texts = []
@@ -4059,6 +4233,21 @@ def _get_process_annotator(config_for_setup: Dict[str, Any]) -> 'LLMAnnotator':
     return annotator
 
 
+def _generate_checked(annotator, prompt_config, *, attempts=3, **kwargs):
+    """Retry only the failed prompt, with the same input and model settings."""
+    if prompt_config.get('response_schema') is None:
+        return annotator.analyze_text_with_model(**kwargs)
+    for attempt in range(1, attempts + 1):
+        response = annotator.analyze_text_with_model(raw_response=True, **kwargs)
+        try:
+            return validation.validate_reply(response, prompt_config)
+        except validation.InvalidAnnotation as exc:
+            logging.getLogger(__name__).warning(
+                "Invalid annotation (%d/%d): %s", attempt, attempts, exc
+            )
+    return None
+
+
 def process_single_prompt(task: Dict[str, Any]) -> Dict[str, Any]:
     """
     Process a single prompt for annotation.
@@ -4154,7 +4343,7 @@ def process_single_prompt(task: Dict[str, Any]) -> Dict[str, Any]:
 
     # Analyze text
     logger.debug(f"[PROCESS] Calling analyze_text_with_model (context_formatted={context_enabled})")
-    result = annotator.analyze_text_with_model(
+    result = _generate_checked(annotator, prompt_config,
         text=text,
         prompt=prompt_text,
         model_config=model_config,
@@ -4182,7 +4371,9 @@ def process_single_prompt(task: Dict[str, Any]) -> Dict[str, Any]:
         'identifier': identifier,
         'final_json': result,
         'inference_time': elapsed,
-        'status': 'success' if result else 'error'
+        'status': 'success' if result else (
+            'invalid_annotation' if validation.enabled([prompt_config]) else 'error'
+        )
     }
 
 
@@ -4265,7 +4456,7 @@ def process_multiple_prompts(task: Dict[str, Any]) -> Dict[str, Any]:
             schema = build_dynamic_schema(expected_keys)
         
         # Analyze with this prompt
-        result = annotator.analyze_text_with_model(
+        result = _generate_checked(annotator, prompt_config,
             text=text,
             prompt=prompt_text,
             model_config=model_config,
@@ -4303,6 +4494,11 @@ def process_multiple_prompts(task: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     final_json = json.dumps(merged, ensure_ascii=False) if merged else None
+    incomplete = validation.enabled(prompts) and (
+        len(collected_json_objects) != len(prompts) or not validation.valid_saved(final_json, prompts)
+    )
+    if incomplete:
+        final_json = None
     elapsed = time.perf_counter() - start_time
     
     return {
@@ -4311,7 +4507,7 @@ def process_multiple_prompts(task: Dict[str, Any]) -> Dict[str, Any]:
         'inference_time': elapsed,
         'raw_json': json.dumps(raw_dict, ensure_ascii=False),
         'cleaned_json': json.dumps(cleaned_dict, ensure_ascii=False),
-        'status': json.dumps(status_dict, ensure_ascii=False)
+        'status': 'invalid_annotation' if incomplete else json.dumps(status_dict, ensure_ascii=False)
     }
 
 

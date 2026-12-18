@@ -30,6 +30,22 @@
 
 </div>
 
+## TL;DR — Three annotation fixes
+
+**1. Resume an interrupted CSV run.** Workers can finish rows out of order.
+Resume matches each saved answer to the original row by ID and text, keeps
+accepted answers, and sends only unfinished rows back to the model.
+
+**2. Keep context within each document.** Turn on document grouping
+and choose a document ID and a sentence number. The model then sees
+neighboring sentences in order, all from the same document.
+
+**3. Catch invalid JSON replies.** Optional validation checks the model's
+original reply against the fields or rules you specify. The tool retries
+invalid replies and leaves the row pending if any prompt still fails.
+
+[How to use these fixes](#annotation-settings)
+
 <p align="center">
   <video
     src="https://github.com/user-attachments/assets/98e7e206-ed6a-4313-828f-2d3909bef5fc"
@@ -259,6 +275,62 @@ Your Labeled Data → Train Multiple Models → Benchmark Performance → Deploy
 - Parallel processing with incremental saves and resume capability
 - Export to Label Studio/Doccano for human review
 - Statistical sample size calculation (95% confidence intervals)
+
+#### Annotation settings
+
+**Resume a CSV run.** Keep both the original input CSV and the partial
+results file. Choose **Resume** to restore the original row order and save
+progress in a new session. Accepted answers keep their timing information.
+Resume stops for review if it cannot identify a row or finds conflicting
+answers for the same row.
+
+The next two options are off by default in **The Annotator** and
+**The Annotator Factory**.
+
+**Limit context to one document.** Enable surrounding sentences, choose
+how many to include before and after the target, then select **Keep context
+within each document**. Choose two columns, such as `id` for the document
+and `sentence.id` for the sentence's position. Each pair must be unique
+and complete. Use integers for sentence positions. Set the row ID for
+saving results separately.
+
+The tool looks up neighbors in the full input, even when you annotate a
+sample. At a document boundary, it uses only the available sentences.
+The output keeps the original row order.
+
+**Validate JSON replies.** After selecting prompts, choose **Validate original
+JSON replies and retry invalid answers**. Press Enter to check the fields
+declared by the prompt, or give a JSON Schema file for each prompt to
+restrict values as well. Both new and saved answers must pass the same checks.
+
+In single-worker and parallel runs, each failed prompt can trigger up to
+two extra requests. Your provider may charge for them. Batch mode keeps
+its existing retry limits. If any prompt still fails, the entire row stays
+blank and pending.
+
+<details>
+<summary>JSON rules and an example schema</summary>
+
+Each reply must be one nonempty JSON object. Before cleanup, the tool
+rejects malformed JSON, duplicate keys, non-finite numbers, and missing
+or unexpected fields. Use distinct prefixes if prompts share field names.
+Values such as `null` and `[]` are allowed unless the schema excludes them.
+
+Use a self-contained JSON Schema (Draft 2020-12). The session saves the
+rules. In Python, set `response_schema` on each prompt dictionary.
+
+This schema accepts only `"yes"` or `"no"` for the field `label`.
+
+```json
+{
+  "type": "object",
+  "required": ["label"],
+  "properties": {"label": {"enum": ["yes", "no"]}},
+  "additionalProperties": false
+}
+```
+
+</details>
 
 ### 🏭 **The Annotator Factory** - End-to-End Pipeline
 
